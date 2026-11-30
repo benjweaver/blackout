@@ -10,7 +10,7 @@ drawing a black bar behind the menu bar. Native AppKit, no network code, no anal
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/blackout-settings-light.png">
-    <img src="docs/screenshots/blackout-settings.png" width="380" alt="Blackout's settings: Hide the notch on, black bar on all displays, rounded desktop corners on, and the lock screen set to black behind the icons.">
+    <img src="docs/screenshots/blackout-settings.png" width="380" alt="Blackout's settings: Hide the notch on, black bar on all displays, rounded screen corners on, and the lock screen set to black behind the icons.">
   </picture>
 </p>
 
@@ -19,7 +19,7 @@ drawing a black bar behind the menu bar. Native AppKit, no network code, no anal
 - Keeps the notch hidden in Mission Control and App Exposé, which draw a strip of their own over the menu bar.
 - Keeps it hidden when macOS draws a menu bar background ("Show menu bar background" or Reduce transparency), following the menu bar as it slides with Spaces, full-screen apps, and Mission Control.
 - Hides the notch on the lock screen too. By default the strip beside the notch turns black while the screen is locked, with Apple's Wi-Fi, battery, and input source icons still showing in it. Or Blackout can switch the display to the size that ends below the camera while locked. This needs Blackout running, so it doesn't apply to the login window at boot or the FileVault unlock screen. Choose in the settings window.
-- Rounded desktop corners at the top and bottom, like the display's own. On by default; you can turn them off.
+- Rounded screen corners at the top and bottom, like the display's own, above windows and full-screen apps. On by default; you can turn them off.
 - Open at login, and an option to hide the menu bar icon entirely for set-and-forget use. With the icon hidden, open Blackout from Applications again to bring the settings window back.
 
 Blackout draws beneath the menu bar. When macOS draws a background of its own there, with

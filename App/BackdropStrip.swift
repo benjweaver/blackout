@@ -56,7 +56,7 @@ final class BackdropStripController: NSObject {
     }
 
     private let log = Logger(subsystem: Bundle.main.bundleIdentifier!, category: "BackdropStrip")
-    private let skyLight = SkyLight()
+    private let skyLight = SkyLight.shared
     private var space: UInt64 = 0
     private var strips: [Strip] = []
     /// By display UUID, as SkyLight names displays.
@@ -602,7 +602,8 @@ private final class StripWindow: NSWindow {
 
 /// The private SkyLight calls for the strips' spaces and the menu bar's state, loaded at run time.
 @MainActor
-private struct SkyLight {
+struct SkyLight {
+    static let shared = SkyLight()
     private typealias MainConnectionID = @convention(c) () -> Int32
     private typealias SpaceCreate = @convention(c) (Int32, Int32, CFDictionary?) -> UInt64
     private typealias SpaceSetAbsoluteLevel = @convention(c) (Int32, UInt64, Int32) -> Void
@@ -705,6 +706,21 @@ private struct SkyLight {
                 guard let type = (space["type"] as? NSNumber)?.intValue, type == 0 || type == 4,
                       let id = ((space["id64"] ?? space["ManagedSpaceID"]) as? NSNumber)?.uint64Value else { continue }
                 result.append((display, id, type == 4))
+            }
+        }
+        return result
+    }
+
+    /// Display UUIDs whose currently active Space is a full-screen Space.
+    func fullScreenDisplays() -> Set<String> {
+        guard let displays = managedDisplaySpaces?(connection)?.takeRetainedValue() as? [[String: Any]] else { return [] }
+        var result = Set<String>()
+        for entry in displays {
+            guard var display = entry["Display Identifier"] as? String else { continue }
+            if display == "Main", let main = Self.uuid(of: CGMainDisplayID()) { display = main }
+            if let current = entry["Current Space"] as? [String: Any],
+               (current["type"] as? NSNumber)?.intValue == 4 {
+                result.insert(display)
             }
         }
         return result

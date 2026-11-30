@@ -24,7 +24,7 @@ struct SettingsView: View {
             }
             .disabled(!settings.isEnabled)
 
-            Toggle("Round the desktop corners", isOn: $settings.roundCorners)
+            Toggle("Round the screen corners", isOn: $settings.roundCorners)
                 .disabled(!settings.isEnabled)
 
             Section {

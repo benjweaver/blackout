@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var window: NSWindow?
     private var subscriptions = Set<AnyCancellable>()
+    private var spaceSettleTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -42,8 +43,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(refresh),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(refresh),
+            self, selector: #selector(spaceChanged),
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(refresh),
+            name: NSWorkspace.screensDidWakeNotification, object: nil)
 
         if !Self.launchedAtLogin { showSettings() }
     }
@@ -79,6 +83,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func refresh() {
         overlay.update(enabled: settings.isEnabled, scope: settings.scope, roundCorners: settings.roundCorners)
+    }
+
+    @objc private func spaceChanged() {
+        refresh()
+        spaceSettleTask?.cancel()
+        spaceSettleTask = Task { @MainActor [weak self] in
+            for delay in [0.15, 0.5] {
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled else { return }
+                self?.refresh()
+            }
+        }
     }
 
     @objc private func showSettings() {

@@ -1,14 +1,19 @@
 import AppKit
+import SwiftUI
 
 /// Draws the black that hides the notch, as click-through windows on each targeted screen.
 ///
-/// The bar and corners sit at desktop level, just above the wallpaper and below every
-/// app window, as if the wallpaper itself had been edited:
-/// - The bar fills the menu bar's strip. On a normal desktop no app window goes there,
-///   so it shows behind the menu bar and the notch disappears. A full-screen app's
-///   window covers it, so the app's own top edge (a VM's menu bar, say) stays visible.
-/// - The optional rounded corners show only where the desktop is exposed, so a
-///   window keeps its own corners.
+/// The bar sits at desktop level, just above the wallpaper and below every app window, as
+/// if the wallpaper itself had been edited:
+/// - It fills the menu bar's strip. On a normal desktop no app window goes there, so it
+///   shows behind the menu bar and the notch disappears. A full-screen app's window covers
+///   it, so the app's own top edge (a VM's menu bar, say) stays visible.
+///
+/// The optional rounded screen corners sit above app windows, the Dock, and full-screen
+/// apps (just below the menu bar) like a display bezel, so windows at the screen edges
+/// stay cleanly rounded everywhere. Top corners sit below the menu bar on desktops, move
+/// to the top edge in full-screen on displays without a notch, and hide automatically
+/// during Mission Control.
 ///
 /// Mission Control and App Exposé draw a strip of their own over the desktop, so a
 /// display with a notch gets a second bar, just below the menu bar's level and above
@@ -16,8 +21,12 @@ import AppKit
 /// notch, and windows stay out of the strip while the menu bar keeps it.
 @MainActor
 final class OverlayController {
-    private enum Kind: CaseIterable {
-        case bar, topCorners, bottomCorners, missionControlBar
+    fileprivate enum Corner: Hashable, CaseIterable {
+        case topLeft, topRight, bottomLeft, bottomRight
+    }
+
+    private enum Kind: Hashable {
+        case bar, corner(Corner), missionControlBar
     }
 
     private struct Key: Hashable {
@@ -25,12 +34,14 @@ final class OverlayController {
         let kind: Kind
     }
 
+    private let skyLight = SkyLight.shared
     private var windows: [Key: NSWindow] = [:]
 
     func update(enabled: Bool, scope: DisplayScope, roundCorners: Bool) {
+        let fullScreenDisplays = roundCorners && enabled ? skyLight.fullScreenDisplays() : []
         var wanted: [Key: NSRect] = [:]
         if enabled {
-            let r = Self.cornerRadius
+            let e = Self.cornerExtent
             for screen in NSScreen.screens {
                 guard let id = screen.displayID else { continue }
                 if scope == .builtInOnly, CGDisplayIsBuiltin(id) == 0 { continue }
@@ -49,10 +60,16 @@ final class OverlayController {
                 }
                 // A display without a menu bar still gets corners, at its top edge.
                 if roundCorners {
-                    wanted[Key(display: id, kind: .topCorners)] =
-                        NSRect(x: f.minX, y: f.maxY - height - r, width: f.width, height: r)
-                    wanted[Key(display: id, kind: .bottomCorners)] =
-                        NSRect(x: f.minX, y: f.minY, width: f.width, height: r)
+                    let isFullScreen = SkyLight.uuid(of: id).map(fullScreenDisplays.contains) ?? false
+                    let topInset = isFullScreen ? screen.safeAreaInsets.top : height
+                    wanted[Key(display: id, kind: .corner(.topLeft))] =
+                        NSRect(x: f.minX, y: f.maxY - topInset - e, width: e, height: e)
+                    wanted[Key(display: id, kind: .corner(.topRight))] =
+                        NSRect(x: f.maxX - e, y: f.maxY - topInset - e, width: e, height: e)
+                    wanted[Key(display: id, kind: .corner(.bottomLeft))] =
+                        NSRect(x: f.minX, y: f.minY, width: e, height: e)
+                    wanted[Key(display: id, kind: .corner(.bottomRight))] =
+                        NSRect(x: f.maxX - e, y: f.minY, width: e, height: e)
                 }
             }
         }
@@ -80,6 +97,9 @@ final class OverlayController {
     /// windows, about 14 for Electron ones), so a window at the screen edge leaves no
     /// sliver of wallpaper between its curve and the black.
     private static let cornerRadius: CGFloat = 17
+    /// Apple's `.continuous` squircle starts curving at ~1.5287 * radius, so the window
+    /// must extend past `cornerRadius` to include the full lead-in tail without clipping.
+    private static let cornerExtent: CGFloat = ceil(cornerRadius * 1.6)
 
     private static func makeWindow(frame: NSRect, kind: Kind) -> NSWindow {
         let window = OverlayWindow(contentRect: frame, styleMask: .borderless,
@@ -92,18 +112,22 @@ final class OverlayController {
         // Windows that join all Spaces show in full-screen ones too, so anything above
         // desktop level would cover the top of a full-screen app.
         window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         switch kind {
         case .bar:
             window.contentView = BarView()
-        case .topCorners, .bottomCorners:
-            window.contentView = CornersView(edge: kind == .topCorners ? .top : .bottom, radius: cornerRadius)
+        case .corner(let corner):
+            // Above windows, Dock, and full-screen apps; below the menu bar and pop-up menus.
+            window.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+            window.contentView = CornerView(corner: corner, radius: cornerRadius)
         case .missionControlBar:
             // Above Mission Control's strip and the Dock it shows, below the menu bar.
             window.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
             window.contentView = MissionControlBarView(frame: NSRect(origin: .zero, size: frame.size))
         }
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         window.orderFrontRegardless()
+        window.setFrame(frame, display: true)
         return window
     }
 }
@@ -155,15 +179,13 @@ private final class MissionControlBarView: NSView {
     }
 }
 
-/// The two inverted corners at the top or bottom edge of the screen.
-private final class CornersView: NSView {
-    enum Edge { case top, bottom }
-
-    let edge: Edge
+/// An inverted continuous-curvature corner wedge at one corner of the screen.
+private final class CornerView: NSView {
+    let corner: OverlayController.Corner
     let radius: CGFloat
 
-    init(edge: Edge, radius: CGFloat) {
-        self.edge = edge
+    init(corner: OverlayController.Corner, radius: CGFloat) {
+        self.corner = corner
         self.radius = radius
         super.init(frame: .zero)
     }
@@ -171,26 +193,19 @@ private final class CornersView: NSView {
     required init?(coder: NSCoder) { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.setFill()
-        let r = radius
-        // Each wedge is the square corner minus a quarter circle centred `r` inside it.
-        let y = edge == .top ? bounds.maxY : 0
-        let dy: CGFloat = edge == .top ? -r : r
-        let left = NSBezierPath()
-        left.move(to: NSPoint(x: 0, y: y))
-        left.line(to: NSPoint(x: r, y: y))
-        left.appendArc(withCenter: NSPoint(x: r, y: y + dy), radius: r,
-                       startAngle: edge == .top ? 90 : 270, endAngle: 180, clockwise: edge == .bottom)
-        left.close()
-        left.fill()
-        let right = NSBezierPath()
-        right.move(to: NSPoint(x: bounds.maxX, y: y))
-        right.line(to: NSPoint(x: bounds.maxX - r, y: y))
-        right.appendArc(withCenter: NSPoint(x: bounds.maxX - r, y: y + dy), radius: r,
-                        startAngle: edge == .top ? 90 : 270, endAngle: edge == .top ? 0 : 360,
-                        clockwise: edge == .top)
-        right.close()
-        right.fill()
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.clear(bounds)
+        let box = max(bounds.width, bounds.height) * 4
+        let rect: CGRect = switch corner {
+        case .topLeft:     CGRect(x: 0, y: bounds.height - box, width: box, height: box)
+        case .topRight:    CGRect(x: bounds.width - box, y: bounds.height - box, width: box, height: box)
+        case .bottomLeft:  CGRect(x: 0, y: 0, width: box, height: box)
+        case .bottomRight: CGRect(x: bounds.width - box, y: 0, width: box, height: box)
+        }
+        ctx.addRect(bounds)
+        ctx.addPath(RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: rect).cgPath)
+        ctx.setFillColor(NSColor.black.cgColor)
+        ctx.fillPath(using: .evenOdd)
     }
 }
 
