@@ -7,6 +7,21 @@ from its section below.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-11-29
+
+### Fixed
+
+- Rounded screen corners now sit above app windows, the Dock, and
+  full-screen apps with Apple's continuous corner curve, instead of hiding
+  behind windows at desktop level. On displays without a notch, the top
+  corners move to the top edge in full-screen Spaces, and all four corners
+  hide during Mission Control.
+
+### Changed
+
+- Renamed "Round the desktop corners" to "Round the screen corners" in the
+  settings window.
+
 ## [1.2.0] - 2026-10-16
 
 ### Added
