@@ -21,8 +21,8 @@ targets:
       properties:
         CFBundleName: Blackout
         CFBundleDisplayName: Blackout
-        CFBundleShortVersionString: "1.2.1"
-        CFBundleVersion: "7"
+        CFBundleShortVersionString: "1.3.0"
+        CFBundleVersion: "8"
         LSUIElement: true
         LSApplicationCategoryType: public.app-category.utilities
         NSHumanReadableCopyright: "GPL-3.0-or-later"

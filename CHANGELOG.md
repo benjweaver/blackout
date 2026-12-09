@@ -7,6 +7,38 @@ from its section below.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-08
+
+### Added
+
+- Rounded screen corners on the lock screen, matching the screen corners setting
+  and fading out with the lock-screen strip on unlock.
+- A "Screen corners" picker in Settings with **All four**, **Top only**, and
+  **Off** options (existing "Round the screen corners" settings are migrated
+  automatically).
+- Option-clicking the menu bar icon toggles Blackout on or off, and the icon
+  dims while paused.
+- The app version now appears in the Settings footer, along with notes when
+  private macOS display interfaces are unavailable or no notched display is
+  connected.
+- A unit test suite (`BlackoutTests`) covering settings migration, corner and
+  menu bar geometry, backdrop keying, and lock-screen mode selection.
+
+### Changed
+
+- Screen corners now match macOS's standard window corner radius instead of a
+  hardcoded curve (and can be overridden via the `CornerRadius` user default).
+- Top screen corners now live per-Space and slide smoothly with the menu bar
+  during full-screen reveals, auto-hide, and Space switches.
+
+### Fixed
+
+- Eliminated colored wallpaper bleeding around the battery and status icons on
+  the lock screen by penalizing chroma in the lock-screen key and covering the
+  right bezel edge solidly.
+- Keyed cached menu bar heights by display resolution so changing display
+  scaling does not reuse a stale height in full-screen Spaces.
+
 ## [1.2.1] - 2026-11-29
 
 ### Fixed
