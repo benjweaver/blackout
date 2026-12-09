@@ -6,6 +6,7 @@ struct SettingsView: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
     @State private var reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    @State private var hasNotchedDisplay = Self.detectNotchedDisplay()
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -24,8 +25,17 @@ struct SettingsView: View {
             }
             .disabled(!settings.isEnabled)
 
-            Toggle("Round the screen corners", isOn: $settings.roundCorners)
-                .disabled(!settings.isEnabled)
+            Picker("Screen corners", selection: $settings.cornerStyle) {
+                ForEach(CornerStyle.allCases) { Text($0.title).tag($0) }
+            }
+            .disabled(!settings.isEnabled)
+
+            if settings.isEnabled && !BackdropStripController.isSupported
+                && (settings.lockScreenStyle == .blackBehindIcons || BackdropStripController.menuBarHasBackground) {
+                Label("Blackout's private macOS display interfaces aren't available on this version of macOS, so blacking behind lock-screen or menu-bar-background icons is off.",
+                      systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+            }
 
             Section {
                 Picker("Lock screen", selection: $settings.lockScreenStyle) {
@@ -53,6 +63,11 @@ struct SettingsView: View {
             }
             Section {
                 Button("Quit Blackout") { NSApp.terminate(nil) }
+            } footer: {
+                if let versionText {
+                    Text(versionText)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
@@ -68,10 +83,24 @@ struct SettingsView: View {
             for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)) { _ in
             reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            hasNotchedDisplay = Self.detectNotchedDisplay()
+        }
+    }
+
+    private var versionText: String? {
+        guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else { return nil }
+        return "Blackout \(version)"
+    }
+
+    private static func detectNotchedDisplay() -> Bool {
+        NSScreen.screens.contains { $0.safeAreaInsets.top > 0 }
+            || UserDefaults.standard.double(forKey: ScreenLock.testInsetKey) > 0
     }
 
     private var lockScreenFooter: String {
-        switch settings.lockScreenStyle {
+        let base = switch settings.lockScreenStyle {
         case .blackBehindIcons:
             "Covers the strip beside the notch with black while the screen is locked. Apple's Wi-Fi, battery, and input source icons still show."
         case .shrinkBelowCamera:
@@ -79,6 +108,10 @@ struct SettingsView: View {
         case .off:
             "The lock screen looks the way macOS draws it."
         }
+        if !hasNotchedDisplay && settings.lockScreenStyle != .off {
+            return base + " Applies to displays with a notch (none currently connected)."
+        }
+        return base
     }
 
     private func setLogin(_ wanted: Bool) {

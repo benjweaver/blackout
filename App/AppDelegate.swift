@@ -9,29 +9,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let lockScreen = LockScreenController()
     private let backdropStrip = BackdropStripController()
     private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
     private var window: NSWindow?
     private var subscriptions = Set<AnyCancellable>()
     private var spaceSettleTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "menubar.rectangle",
                                      accessibilityDescription: "Blackout")
-        item.menu = buildMenu()
+        item.button?.target = self
+        item.button?.action = #selector(statusItemClicked)
+        item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        statusMenu = buildMenu()
         statusItem = item
         NSApp.mainMenu = Self.makeMainMenu()
 
         // Values arrive from the publishers before the properties change, so pass them through.
-        settings.$isEnabled.combineLatest(settings.$scope, settings.$roundCorners)
-            .sink { [weak self] enabled, scope, round in
-                self?.overlay.update(enabled: enabled, scope: scope, roundCorners: round)
+        settings.$isEnabled.combineLatest(settings.$scope, settings.$cornerStyle)
+            .sink { [weak self] enabled, scope, cornerStyle in
+                self?.statusItem?.button?.alphaValue = enabled ? 1.0 : 0.45
+                self?.overlay.update(enabled: enabled, scope: scope, cornerStyle: cornerStyle)
             }
             .store(in: &subscriptions)
-        settings.$isEnabled.combineLatest(settings.$lockScreenStyle, settings.$scope)
-            .sink { [weak self] enabled, style, scope in
+        settings.$isEnabled.combineLatest(settings.$lockScreenStyle, settings.$scope, settings.$cornerStyle)
+            .sink { [weak self] enabled, style, scope, cornerStyle in
                 self?.lockScreen.update(wanted: enabled && style == .shrinkBelowCamera)
                 self?.backdropStrip.update(lockScreen: enabled && style == .blackBehindIcons, menuBar: enabled,
-                                           allDisplays: scope == .allDisplays)
+                                           allDisplays: scope == .allDisplays,
+                                           lockScreenCorners: enabled ? cornerStyle : .off)
             }
             .store(in: &subscriptions)
         lockScreen.onRestore = { [weak self] in self?.refresh() }
@@ -48,6 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(refresh),
             name: NSWorkspace.screensDidWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(refresh),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
 
         if !Self.launchedAtLogin { showSettings() }
     }
@@ -82,7 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func refresh() {
-        overlay.update(enabled: settings.isEnabled, scope: settings.scope, roundCorners: settings.roundCorners)
+        overlay.update(enabled: settings.isEnabled, scope: settings.scope, cornerStyle: settings.cornerStyle)
     }
 
     @objc private func spaceChanged() {
@@ -124,6 +135,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return menu
     }
 
+    @objc private func statusItemClicked() {
+        if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
+            toggleEnabled()
+            return
+        }
+        statusItem?.menu = statusMenu
+        statusItem?.button?.performClick(nil)
+    }
+
     @objc private func toggleEnabled() {
         settings.isEnabled.toggle()
     }
@@ -132,5 +152,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.item(withTag: 1)?.state = settings.isEnabled ? .on : .off
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        statusItem?.menu = nil
     }
 }

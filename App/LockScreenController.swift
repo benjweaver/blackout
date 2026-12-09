@@ -89,6 +89,33 @@ final class LockScreenController: NSObject {
         onRestore?()
     }
 
+    struct DisplayModeDescriptor: Equatable {
+        let width: Int
+        let height: Int
+        let pixelWidth: Int
+        let refreshRate: Double
+        let isUsableForDesktopGUI: Bool
+    }
+
+    /// Selects the index of the tallest candidate shorter than `current` with the same width
+    /// and pixel width, usable on the desktop, at the closest refresh rate.
+    static func selectNoNotchModeIndex(current: DisplayModeDescriptor,
+                                       candidates: [DisplayModeDescriptor],
+                                       inset: CGFloat) -> Int? {
+        let range = Int((inset / 2).rounded(.down))...Int((inset * 2).rounded(.up))
+        let matches = candidates.indices.filter { index in
+            let mode = candidates[index]
+            return mode.width == current.width && mode.pixelWidth == current.pixelWidth
+                && mode.isUsableForDesktopGUI && range.contains(current.height - mode.height)
+        }
+        return matches.min { aIndex, bIndex in
+            let aMode = candidates[aIndex], bMode = candidates[bIndex]
+            let a = (current.height - aMode.height, abs(aMode.refreshRate - current.refreshRate))
+            let b = (current.height - bMode.height, abs(bMode.refreshRate - current.refreshRate))
+            return a < b
+        }
+    }
+
     /// The tallest mode shorter than `current` with the same width and pixel width,
     /// usable on the desktop, at the closest refresh rate. Notched panels list each size
     /// twice, with and without the strip beside the camera, and the strip isn't exactly
@@ -96,16 +123,17 @@ final class LockScreenController: NSObject {
     private static func noNotchMode(for id: CGDirectDisplayID, current: CGDisplayMode,
                                     inset: CGFloat) -> CGDisplayMode? {
         let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
-        let range = Int((inset / 2).rounded(.down))...Int((inset * 2).rounded(.up))
-        let candidates = (CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] ?? []).filter {
-            $0.width == current.width && $0.pixelWidth == current.pixelWidth
-                && $0.isUsableForDesktopGUI() && range.contains(current.height - $0.height)
-        }
-        return candidates.min {
-            let a = (current.height - $0.height, abs($0.refreshRate - current.refreshRate))
-            let b = (current.height - $1.height, abs($1.refreshRate - current.refreshRate))
-            return a < b
-        }
+        let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] ?? []
+        let currentDescriptor = descriptor(for: current)
+        guard let index = selectNoNotchModeIndex(current: currentDescriptor,
+                                                 candidates: modes.map(descriptor(for:)),
+                                                 inset: inset) else { return nil }
+        return modes[index]
+    }
+
+    private static func descriptor(for mode: CGDisplayMode) -> DisplayModeDescriptor {
+        DisplayModeDescriptor(width: mode.width, height: mode.height, pixelWidth: mode.pixelWidth,
+                              refreshRate: mode.refreshRate, isUsableForDesktopGUI: mode.isUsableForDesktopGUI())
     }
 
     /// For this app only, so the system reverts if Blackout quits or crashes.

@@ -33,6 +33,14 @@ final class BackdropStripController: NSObject {
         let keyLayers: [CALayer]
     }
 
+    /// One corner wedge window in the private space, for the lock screen.
+    private struct LockCorner {
+        let display: String
+        let corner: OverlayController.Corner
+        let window: NSWindow
+        let layer: CAShapeLayer
+    }
+
     /// Where the menu bar strip goes on one screen.
     private struct MenuBarGeometry {
         let frame: CGRect
@@ -59,11 +67,13 @@ final class BackdropStripController: NSObject {
     private let skyLight = SkyLight.shared
     private var space: UInt64 = 0
     private var strips: [Strip] = []
+    private var lockCorners: [LockCorner] = []
     /// By display UUID, as SkyLight names displays.
     private var menuBarGeometry: [String: MenuBarGeometry] = [:]
     /// By Space ID.
     private var menuBarStrips: [UInt64: MenuBarStrip] = [:]
     private var lockScreenWanted = false
+    private var lockScreenCorners: CornerStyle = .off
     private var menuBarWanted = false
     private var allDisplays = true
     /// How far each Space's menu bar is revealed, 0 (hidden) to 1, by Space ID.
@@ -76,9 +86,25 @@ final class BackdropStripController: NSObject {
     /// What the strips were last built for, so screen changes that leave it alone (the
     /// Dock showing or hiding, say) don't rebuild every window.
     private var builtFor: [ScreenLayout] = []
-    /// Each display's menu bar height from its visible frame, by display UUID, for when a
-    /// full-screen app has hidden the menu bar and the visible frame reaches the top.
-    private var menuBarHeights: [String: CGFloat] = [:]
+    /// Each display's menu bar height from its visible frame, keyed by display UUID and
+    /// logical size, for when a full-screen app has hidden it or resolution changes.
+    private struct DisplaySizeKey: Hashable {
+        let display: String
+        let width: CGFloat
+        let height: CGFloat
+    }
+    private var menuBarHeights: [DisplaySizeKey: CGFloat] = [:]
+
+    static var isSupported: Bool {
+        SkyLight.shared.isAvailable
+            && NSClassFromString("CABackdropLayer") != nil
+            && NSClassFromString("CAFilter") != nil
+    }
+
+    static var menuBarHasBackground: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || UserDefaults.standard.bool(forKey: menuBarBackgroundKey)
+    }
 
     /// What one screen's strips depend on.
     private struct ScreenLayout: Equatable {
@@ -91,14 +117,20 @@ final class BackdropStripController: NSObject {
     }
 
     // Lock-screen tuning, measured on a 16-inch MacBook Pro. loginwindow right-aligns its
-    // icons 20 pt from the screen edge and centers their glyphs about 12.5–24 pt from the top.
-    // The glyphs sit below full white and wallpaper highlights reach the same brightness,
-    // so the key covers only a zone around the icons, and only the band the glyphs fill.
+    // icons ~20 pt from the screen edge and centers their glyphs about 12.5–24 pt from the top.
+    // The glyphs sit below full white while daytime blue/sky wallpapers can pass a low raw
+    // threshold, so the key uses threshold 0.48 with chroma penalty 1.8 to black out colored
+    // sky backgrounds while keeping white glyphs transparent, and covers only the glyph band.
     private var keyZoneWidth: CGFloat { Self.setting("LockScreenKeyZoneWidth", 150) }
+    private var keyRightMargin: CGFloat { Self.setting("LockScreenKeyRightMargin", 14) }
     private var keyBandTop: CGFloat { Self.setting("LockScreenKeyBandTop", 11) }
     private var keyBandBottom: CGFloat { Self.setting("LockScreenKeyBandBottom", 26) }
-    private var lockKey: BackdropKey { BackdropKey(gain: Self.setting("LockScreenKeyGain", 30),
-                                   threshold: Self.setting("LockScreenKeyThreshold", 0.25), anyChannel: false) }
+    private var lockKey: BackdropKey {
+        BackdropKey(gain: Self.setting("LockScreenKeyGain", 30),
+                    threshold: Self.setting("LockScreenKeyThreshold", 0.48),
+                    anyChannel: false,
+                    chromaPenalty: Self.setting("LockScreenKeyChromaPenalty", 1.8))
+    }
     /// Measured on a 16-inch MacBook Pro: the desktop takes about 0.3 s to settle after unlock.
     private var unlockHold: Double { Self.setting("LockScreenUnlockHold", 0.5) }
     private static let unlockFadeDuration = 0.25
@@ -144,19 +176,23 @@ final class BackdropStripController: NSObject {
 
     /// `lockScreen`: black behind the icons while locked. `menuBar`: cover the menu bar's
     /// own background when macOS draws one, on every display or (`allDisplays` false) only
-    /// the built-in one. The space and windows exist while either is on.
-    func update(lockScreen: Bool, menuBar: Bool, allDisplays: Bool) {
-        let wasOn = lockScreenWanted || menuBarWanted
-        let scopeChanged = allDisplays != self.allDisplays
+    /// the built-in one. `lockScreenCorners`: rounded corners shown above the lock screen.
+    /// The space and windows exist while any is on.
+    func update(lockScreen: Bool, menuBar: Bool, allDisplays: Bool, lockScreenCorners: CornerStyle) {
+        let wasOn = lockScreenWanted || menuBarWanted || self.lockScreenCorners != .off
+        let layoutChanged = allDisplays != self.allDisplays
+            || lockScreenCorners != self.lockScreenCorners
+            || (lockScreen != self.lockScreenWanted && lockScreenCorners != .off)
         lockScreenWanted = lockScreen
+        self.lockScreenCorners = lockScreenCorners
         menuBarWanted = menuBar
         self.allDisplays = allDisplays
-        let isOn = lockScreen || menuBar
+        let isOn = lockScreen || menuBar || lockScreenCorners != .off
         if isOn && !wasOn {
             setUp()
         } else if !isOn && wasOn {
             tearDown()
-        } else if scopeChanged && !isLocked && space != 0 {
+        } else if layoutChanged && !isLocked && space != 0 {
             mode = .hidden
             buildStrips()
             reconcile()
@@ -184,6 +220,8 @@ final class BackdropStripController: NSObject {
     private func tearDown() {
         strips.forEach { $0.window.close() }
         strips = []
+        lockCorners.forEach { $0.window.close() }
+        lockCorners = []
         menuBarStrips.values.flatMap(\.windows).forEach { $0.close() }
         menuBarStrips = [:]
         menuBarGeometry = [:]
@@ -231,18 +269,18 @@ final class BackdropStripController: NSObject {
     }
 
     /// Whether macOS draws a background of its own over Blackout's bar.
-    private var menuBarHasBackground: Bool {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-            || UserDefaults.standard.bool(forKey: Self.menuBarBackgroundKey)
-    }
+    private var menuBarHasBackground: Bool { Self.menuBarHasBackground }
 
     /// Geometry is read only while unlocked. While locked, something else (the no-notch
-    /// display mode, say) may have removed the notch row, so the strips hide until it's back.
+    /// display mode, say) may have removed the notch row, so the strips hide until it's back
+    /// and any lock-screen corners re-align to the current screen bounds.
     @objc private func screensChanged() {
         guard space != 0 else { return }
         if !isLocked && screenLayouts() != builtFor {
             mode = .hidden
             buildStrips()
+        } else if isLocked {
+            updateLockCornerFrames()
         }
         reconcile()
     }
@@ -253,9 +291,17 @@ final class BackdropStripController: NSObject {
                 || UserDefaults.standard.double(forKey: ScreenLock.testInsetKey) > 0)
     }
 
+    private var lockStripActive: Bool {
+        lockScreenWanted && notchRowPresent
+    }
+
+    private var lockCornersActive: Bool {
+        lockScreenCorners != .off && !lockCorners.isEmpty
+    }
+
     private var wantedMode: Mode {
         guard space != 0 else { return .hidden }
-        if isLocked { return lockScreenWanted && notchRowPresent ? .lockScreen : .hidden }
+        if isLocked { return (lockStripActive || lockCornersActive) ? .lockScreen : .hidden }
         return menuBarWanted && menuBarHasBackground && !menuBarGeometry.isEmpty ? .menuBar : .hidden
     }
 
@@ -278,6 +324,7 @@ final class BackdropStripController: NSObject {
                 CATransaction.begin()
                 CATransaction.setAnimationDuration(Self.unlockFadeDuration)
                 self.strips.forEach { $0.lockScreen.opacity = 0 }
+                self.lockCorners.forEach { $0.layer.opacity = 0 }
                 CATransaction.commit()
                 try? await Task.sleep(for: .seconds(Self.unlockFadeDuration))
                 guard !Task.isCancelled else { return }
@@ -300,8 +347,12 @@ final class BackdropStripController: NSObject {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for strip in strips {
-            strip.lockScreen.isHidden = !lockScreen
+            strip.lockScreen.isHidden = !(lockScreen && lockStripActive)
             strip.lockScreen.opacity = 1
+        }
+        for corner in lockCorners {
+            corner.layer.isHidden = !(lockScreen && lockCornersActive)
+            corner.layer.opacity = 1
         }
         menuBarLayoutsShown = menuBar
         CATransaction.commit()
@@ -355,8 +406,9 @@ final class BackdropStripController: NSObject {
             let inset = testInset > 0 ? testInset : screen.safeAreaInsets.top
             let hasNotch = inset > 0
             let visibleHeight = frame.maxY - screen.visibleFrame.maxY
-            if visibleHeight > 0 { menuBarHeights[display] = visibleHeight }
-            let menuBarHeight = max(inset, menuBarHeights[display] ?? NSApp.mainMenu?.menuBarHeight ?? 0)
+            let sizeKey = DisplaySizeKey(display: display, width: frame.width, height: frame.height)
+            if visibleHeight > 0 { menuBarHeights[sizeKey] = visibleHeight }
+            let menuBarHeight = max(inset, menuBarHeights[sizeKey] ?? NSApp.mainMenu?.menuBarHeight ?? 0)
             // The strips beside the notch; on a test display, either side of a 200 pt
             // fake notch in the middle; without a notch, the whole width.
             let leftEnd = hasNotch ? (screen.auxiliaryTopLeftArea?.maxX ?? frame.midX - 100) - frame.minX : frame.width / 2
@@ -366,11 +418,58 @@ final class BackdropStripController: NSObject {
         }
     }
 
+    static func lockScreenCornerFrames(
+        screenFrame: CGRect, inset: CGFloat, hasLockStrip: Bool,
+        style: CornerStyle, extent: CGFloat
+    ) -> [OverlayController.Corner: CGRect] {
+        guard style != .off else { return [:] }
+        let topInset = hasLockStrip ? inset : 0
+        var frames: [OverlayController.Corner: CGRect] = [
+            .topLeft: CGRect(x: screenFrame.minX, y: screenFrame.maxY - topInset - extent,
+                             width: extent, height: extent),
+            .topRight: CGRect(x: screenFrame.maxX - extent, y: screenFrame.maxY - topInset - extent,
+                              width: extent, height: extent),
+        ]
+        if style == .all {
+            frames[.bottomLeft] = CGRect(x: screenFrame.minX, y: screenFrame.minY,
+                                         width: extent, height: extent)
+            frames[.bottomRight] = CGRect(x: screenFrame.maxX - extent, y: screenFrame.minY,
+                                          width: extent, height: extent)
+        }
+        return frames
+    }
+
+    private func updateLockCornerFrames() {
+        guard !lockCorners.isEmpty else { return }
+        let testInset = UserDefaults.standard.double(forKey: ScreenLock.testInsetKey)
+        var screensByUUID: [String: NSScreen] = [:]
+        for screen in NSScreen.screens {
+            guard let id = screen.displayID, let uuid = SkyLight.uuid(of: id) else { continue }
+            screensByUUID[uuid] = screen
+        }
+        for lockCorner in lockCorners {
+            guard let screen = screensByUUID[lockCorner.display] else { continue }
+            let inset = testInset > 0 ? testInset : screen.safeAreaInsets.top
+            let hasLockStrip = lockScreenWanted && inset > 0
+            let extent = lockCorner.layer.bounds.width
+            let frames = Self.lockScreenCornerFrames(
+                screenFrame: screen.frame, inset: inset, hasLockStrip: hasLockStrip,
+                style: lockScreenCorners, extent: extent)
+            if let frame = frames[lockCorner.corner], lockCorner.window.frame != frame {
+                lockCorner.window.setFrame(frame, display: true)
+            }
+        }
+    }
+
     private func buildStrips() {
         strips.forEach { $0.window.close() }
         strips = []
+        lockCorners.forEach { $0.window.close() }
+        lockCorners = []
         menuBarGeometry = [:]
         builtFor = screenLayouts()
+        let cornerRadius = OverlayController.effectiveCornerRadius()
+        let cornerExtent = OverlayController.cornerExtent(for: cornerRadius)
         for (index, screen) in builtFor.enumerated() {
             let frame = screen.frame, inset = screen.inset, rightStart = screen.rightStart
             if inset > 0 {
@@ -390,13 +489,35 @@ final class BackdropStripController: NSObject {
                 strips.append(Strip(window: window, lockScreen: layout, keyLayers: keys))
             }
 
+            let hasLockStrip = lockScreenWanted && inset > 0
+            for (corner, rect) in Self.lockScreenCornerFrames(
+                screenFrame: frame, inset: inset, hasLockStrip: hasLockStrip,
+                style: lockScreenCorners, extent: cornerExtent) {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                let layer = CAShapeLayer()
+                layer.frame = CGRect(origin: .zero, size: rect.size)
+                layer.path = OverlayController.cornerPath(corner: corner, size: rect.size, radius: cornerRadius)
+                layer.fillRule = .evenOdd
+                layer.fillColor = NSColor.black.cgColor
+                layer.isHidden = true
+                CATransaction.commit()
+                let window = Self.makeStripWindow(rect, layout: layer)
+                layer.contentsScale = window.backingScaleFactor
+                window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+                window.orderFrontRegardless()
+                window.setFrame(rect, display: true)
+                skyLight.add(window, to: space)
+                lockCorners.append(LockCorner(display: screen.display, corner: corner, window: window, layer: layer))
+            }
+
             let menuBarHeight = screen.menuBarHeight
             if menuBarWanted && menuBarHeight > 0 {
                 menuBarGeometry[screen.display] = MenuBarGeometry(
                     frame: CGRect(x: frame.minX, y: frame.maxY - menuBarHeight, width: frame.width, height: menuBarHeight),
                     leftEnd: screen.leftEnd, rightStart: rightStart, index: index)
             }
-            log.info("Screen \(index): lock strip \(inset > 0), menu bar height \(menuBarHeight)")
+            log.info("Screen \(index): lock strip \(inset > 0), lock corners \(self.lockScreenCorners.rawValue), menu bar height \(menuBarHeight)")
         }
         menuBarStrips.values.flatMap(\.windows).forEach { $0.close() }
         menuBarStrips = [:]
@@ -493,21 +614,30 @@ final class BackdropStripController: NSObject {
     }
 
     /// Black from the left edge through the notch, so screenshots show no gap under the
-    /// camera; then the key zone at the right edge, keyed only across the glyphs' band.
+    /// camera; then the key zone at the right edge, keyed only across the glyphs' band and
+    /// inset from the empty right margin.
     private func makeLockScreenLayout(width: CGFloat, inset: CGFloat, top: CGFloat, rightStart: CGFloat,
                                       name: String, keys: inout [CALayer]) -> CALayer {
         let container = CALayer()
         container.frame = CGRect(x: 0, y: top - inset, width: width, height: inset)
         let zone = min(keyZoneWidth, width - rightStart)
         let keyStart = width - zone
+        let rightMargin = min(keyRightMargin, max(0, zone - 1))
+        let keyWidth = zone - rightMargin
         let bandTop = min(keyBandTop, inset), bandBottom = min(keyBandBottom, inset)
         // Nothing black goes under a key layer, since its backdrop would sample it.
-        for rect in [CGRect(x: 0, y: 0, width: keyStart, height: inset),
-                     CGRect(x: keyStart, y: 0, width: zone, height: inset - bandBottom),
-                     CGRect(x: keyStart, y: inset - bandTop, width: zone, height: bandTop)] {
+        var blackRects = [
+            CGRect(x: 0, y: 0, width: keyStart, height: inset),
+            CGRect(x: keyStart, y: 0, width: keyWidth, height: inset - bandBottom),
+            CGRect(x: keyStart, y: inset - bandTop, width: keyWidth, height: bandTop),
+        ]
+        if rightMargin > 0 {
+            blackRects.append(CGRect(x: width - rightMargin, y: 0, width: rightMargin, height: inset))
+        }
+        for rect in blackRects {
             container.addSublayer(Self.blackLayer(rect))
         }
-        if let key = lockKey.makeLayer(frame: CGRect(x: keyStart, y: inset - bandBottom, width: zone,
+        if let key = lockKey.makeLayer(frame: CGRect(x: keyStart, y: inset - bandBottom, width: keyWidth,
                                                      height: bandBottom - bandTop), name: "\(name)-lock") {
             container.addSublayer(key)
             keys.append(key)
@@ -545,12 +675,53 @@ final class BackdropStripController: NSObject {
     }
 }
 
-/// How a backdrop is keyed: each channel above `threshold` counts as glyph. With
-/// `anyChannel`, one such channel makes a pixel glyph; otherwise all three must be.
+/// How a backdrop is keyed: each channel above `threshold` (penalized by chroma when
+/// `chromaPenalty > 0`) counts as glyph. With `anyChannel`, one such channel makes a
+/// pixel glyph; otherwise all three must be.
 struct BackdropKey {
     let gain: Double
     let threshold: Double
     let anyChannel: Bool
+    let chromaPenalty: Double
+
+    init(gain: Double, threshold: Double, anyChannel: Bool, chromaPenalty: Double = 0) {
+        self.gain = gain
+        self.threshold = threshold
+        self.anyChannel = anyChannel
+        self.chromaPenalty = chromaPenalty
+    }
+
+    func thresholdMatrixValues() -> [Float] {
+        let k = Float(gain)
+        let t = Float(threshold)
+        let s = Float(chromaPenalty)
+        let diag = k * (1 + s)
+        let off = -k * (s / 2)
+        return [diag, off, off, 0, -k * t,
+                off, diag, off, 0, -k * t,
+                off, off, diag, 0, -k * t,
+                0, 0, 0, 1, 0]
+    }
+
+    func alphaMatrixValues() -> [Float] {
+        [0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0,
+         0, 0, 0, 0, 0,
+         // All three above: sum 3 → alpha 0. Any above: sum ≥ 1 → alpha 0.
+         -1, -1, -1, 0, anyChannel ? 1 : 3]
+    }
+
+    /// Simulates the two clamped `CAColorMatrix` passes: returns `1` for opaque black
+    /// (background hidden) and `0` for transparent (glyph shows through).
+    func evaluateAlpha(r: Double, g: Double, b: Double) -> Double {
+        func clamp01(_ x: Double) -> Double { max(0, min(1, x)) }
+        let m = thresholdMatrixValues().map(Double.init)
+        let r1 = clamp01(m[0] * r + m[1] * g + m[2] * b + m[4])
+        let g1 = clamp01(m[5] * r + m[6] * g + m[7] * b + m[9])
+        let b1 = clamp01(m[10] * r + m[11] * g + m[12] * b + m[14])
+        let a = alphaMatrixValues().map(Double.init)
+        return clamp01(a[15] * r1 + a[16] * g1 + a[17] * b1 + a[19])
+    }
 
     /// A backdrop layer whose filters give opaque black for background and transparency
     /// for glyphs, so whatever is beneath shows through only where it's bright. The first
@@ -559,12 +730,8 @@ struct BackdropKey {
     @MainActor
     func makeLayer(frame: CGRect, name: String) -> CALayer? {
         guard let backdropClass = NSClassFromString("CABackdropLayer") as? CALayer.Type,
-              let threshold = Self.colorMatrix(perChannelGain: Float(gain), threshold: Float(threshold)),
-              let alpha = Self.colorMatrix([0, 0, 0, 0, 0,
-                                            0, 0, 0, 0, 0,
-                                            0, 0, 0, 0, 0,
-                                            // All three above: sum 3 → alpha 0. Any above: sum ≥ 1 → alpha 0.
-                                            -1, -1, -1, 0, anyChannel ? 1 : 3]) else { return nil }
+              let threshold = Self.colorMatrix(thresholdMatrixValues()),
+              let alpha = Self.colorMatrix(alphaMatrixValues()) else { return nil }
         let layer = backdropClass.init()
         layer.frame = frame
         layer.setValue(true, forKey: "windowServerAware")
@@ -573,13 +740,6 @@ struct BackdropKey {
         layer.setValue(name, forKey: "groupName")
         layer.filters = [threshold, alpha]
         return layer
-    }
-
-    private static func colorMatrix(perChannelGain k: Float, threshold t: Float) -> NSObject? {
-        colorMatrix([k, 0, 0, 0, -k * t,
-                     0, k, 0, 0, -k * t,
-                     0, 0, k, 0, -k * t,
-                     0, 0, 0, 1, 0])
     }
 
     /// A Core Animation color-matrix filter: 20 values in row order R, G, B, A, with the
@@ -729,6 +889,10 @@ struct SkyLight {
     var isAvailable: Bool {
         connection != 0 && spaceCreate != nil && setLevel != nil && showSpaces != nil
             && hideSpaces != nil && addWindows != nil && spaceDestroy != nil
+    }
+
+    var canManageSpaces: Bool {
+        connection != 0 && addWindows != nil && spacesForWindows != nil && managedDisplaySpaces != nil
     }
 
     func createSpace(level: Int32) -> UInt64 {
