@@ -13,7 +13,7 @@ import SwiftUI
 /// apps (just below the menu bar) like a display bezel, so windows at the screen edges
 /// stay cleanly rounded everywhere. Top corners sit below the menu bar on desktops, move
 /// to the top edge in full-screen on displays without a notch, and hide automatically
-/// during Mission Control.
+/// during Mission Control. Each corner matches macOS's system window corner curve and radius.
 ///
 /// Mission Control and App Exposé draw a strip of their own over the desktop, so a
 /// display with a notch gets a second bar, just below the menu bar's level and above
@@ -93,10 +93,21 @@ final class OverlayController {
         max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
     }
 
-    /// Slightly larger than the corner radius of current macOS windows (16 for AppKit
-    /// windows, about 14 for Electron ones), so a window at the screen edge leaves no
-    /// sliver of wallpaper between its curve and the black.
-    private static let cornerRadius: CGFloat = 17
+    /// Standard window corner radius on the running macOS (16 on macOS 26+, 10 on earlier
+    /// releases), read from an offscreen titled window so screen corners match macOS windows.
+    private static let cornerRadius: CGFloat = {
+        let probe = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+                             styleMask: [.titled, .closable, .resizable],
+                             backing: .buffered, defer: true)
+        let selector = NSSelectorFromString("_cornerRadius")
+        for candidate in [probe.contentView?.superview, probe].compactMap({ $0 }) where candidate.responds(to: selector) {
+            typealias CornerRadiusFn = @convention(c) (AnyObject, Selector) -> CGFloat
+            let imp = candidate.method(for: selector)
+            let radius = unsafeBitCast(imp, to: CornerRadiusFn.self)(candidate, selector)
+            if radius > 0 { return radius }
+        }
+        return ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 ? 16 : 10
+    }()
     /// Apple's `.continuous` squircle starts curving at ~1.5287 * radius, so the window
     /// must extend past `cornerRadius` to include the full lead-in tail without clipping.
     private static let cornerExtent: CGFloat = ceil(cornerRadius * 1.6)
